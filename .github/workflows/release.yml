@@ -23,9 +23,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # never replace a release people may already have downloaded
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then echo "::error::$GITHUB_REF_NAME is already released"; exit 1; fi
+          # never replace files people may already have downloaded
+          n=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length' 2>/dev/null || echo none)
+          case "$n" in none|0) ;; *) echo "::error::$GITHUB_REF_NAME already has files. Use a new version."; exit 1 ;; esac
           cd dist && sha256sum *.zip > SHA256SUMS.txt && cd ..
           awk '/^## /{n++} n==1' CHANGELOG.md | sed 1d > notes.md
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre=--latest ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "Primal's Modern Video To Bootanimation $GITHUB_REF_NAME" --notes-file notes.md $pre
+          title="Primal's Modern Video To Bootanimation $GITHUB_REF_NAME"
+          if [ "$n" = none ]; then
+            gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --title "$title" --notes-file notes.md $pre
+          else # made by hand on the Releases page: add the tested files
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file notes.md $pre
+          fi

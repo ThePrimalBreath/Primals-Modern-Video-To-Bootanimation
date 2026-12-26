@@ -1,0 +1,758 @@
+#!/system/bin/sh
+# Primal's Modern Video To Bootanimation: engine.
+# Copyright (C) 2026 Primal Breath. Based on video-to-bootanimation by rhythmcache.
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Answers start with "OK" or "ERR|reason"; lists follow as tab separated lines.
+umask 022
+ID=primal-modern-bootanimation
+R="${PMVB_ROOT:-}"                                  # only set by the tests
+ADB="$R/data/adb"
+MOD="$ADB/modules/$ID"
+case "$0" in */bin/pmvb) SELF_DIR="${0%/bin/pmvb}" ;; *) SELF_DIR="$MOD" ;; esac
+BIN="$SELF_DIR/bin"
+D="$ADB/$ID"
+WEB="$SELF_DIR/webroot"
+if [ -d "$R/storage/emulated/0" ]; then SD="$R/storage/emulated/0"; else SD="$R/data/media/0"; fi
+U="$SD/Primal Bootanimations"
+LIB="$U/Animations"; VID="$U/Videos"; BAK="$U/Backups"; EXP="$U/Exports"
+ACTIVE="$D/active.zip"
+JOB="$D/job"
+TP="$D/tmp/$$"                                      # scratch folder of this run
+CONF="$D/settings.conf"
+THEME="$R/data/system/theme/boots"
+GUARD="$ADB/post-fs-data.d/$ID-guard.sh"
+FF="$BIN/ffmpeg"; PMZ="$BIN/pmz"
+MAX_UNPACK=1500000000
+TAB="$(printf '\t')"
+BOM="$(printf '\357\273\277')"
+NL='
+'
+if ! command -v awk >/dev/null 2>&1; then
+  for _b in "$ADB/ksu/bin/busybox" "$ADB/ap/bin/busybox" "$ADB/magisk/busybox"; do
+    [ -x "$_b" ] && { BB="$_b"; awk() { "$BB" awk "$@"; }; break; }
+  done
+fi
+
+ok() { echo OK; }
+err() { echo "ERR|$*"; exit 1; }
+drop() { # the only place that deletes: just the module's own files, never anything else
+  for _x in "$@"; do
+    case "$_x" in
+      */../*|*/..) continue ;;
+      "$D"/?*|"$WEB"/cache/?*|"$WEB"/thumbs/?*|"$MOD/system"|"$MOD/system.prop"|"$GUARD") ;;
+      "$LIB"/?*|"$VID"/?*|"$BAK"/?*|"$EXP"/?*|"$THEME/bootanimation.zip"|"$THEME/.pmvb.tmp") ;;
+      *) continue ;;
+    esac
+    rm -rf "${_x:?}"
+  done
+}
+LOCKED=0
+finish() { drop "$TP"; [ "$LOCKED" = 0 ] || drop "$D/lock"; }
+trap finish EXIT
+lock() { # one change at a time. A lock left by a killed run is taken over
+  mkdir -p "$D"; _l=0
+  until mkdir "$D/lock" 2>/dev/null; do
+    _o="$(cat "$D/lock/pid" 2>/dev/null)"
+    if [ -n "$_o" ] && ! grep -q pmvb "/proc/$_o/cmdline" 2>/dev/null; then drop "$D/lock"; continue; fi
+    _l=$((_l + 1)); [ "$_l" -gt 120 ] && err "The module is busy with something else. Try again in a moment."
+    [ -z "$_o" ] && [ "$_l" -gt 5 ] && drop "$D/lock"
+    sleep 1
+  done
+  echo $$ > "$D/lock/pid"; LOCKED=1
+}
+log() {
+  mkdir -p "$D" 2>/dev/null
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$D/log.txt"
+  if [ "$(wc -c < "$D/log.txt")" -gt 200000 ]; then tail -c 100000 "$D/log.txt" > "$D/log.tmp" && mv -f "$D/log.tmp" "$D/log.txt"; fi
+}
+size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+key() { printf '%s' "$1" | md5sum | cut -c1-16; }
+isnum() { case "$1" in ''|.|*[!0-9.]*|*.*.*) return 1 ;; esac; }
+isint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 9 ]; }
+calc() { awk "BEGIN{printf \"%.4f\", $1}"; }
+yes() { awk "BEGIN{exit !($1)}"; }
+prop() { getprop "$1" 2>/dev/null; }
+without() { # take line $1 out of file $2. The old file stays when the new one could not be written
+  grep -vxF -- "$1" "$2" > "$2.tmp"; [ $? -le 1 ] && [ -f "$2.tmp" ] && [ "$(grep -cvxF -- "$1" "$2")" = "$(wc -l < "$2.tmp" | tr -d ' ')" ] && mv -f "$2.tmp" "$2" || { drop "$2.tmp"; err "Storage is full, so nothing was changed"; }
+}
+
+# ---- settings
+get() { _v="$(sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -n 1)"; echo "${_v:-$2}"; }
+put() { { grep -v "^$1=" "$CONF" 2>/dev/null; echo "$1=$2"; } > "$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"; }
+set_setting() {
+  case "$1:$2" in
+    mount:auto|mount:mount|mount:bind|mount:theme) ;;
+    random:off|random:all|random:fav) ;;
+    sound:on|sound:off|theme_ui:dark|theme_ui:light|theme_ui:system) ;;
+    guard:0|guard:2|guard:3|guard:4|guard:5) ;;
+    sort:new|sort:name|sort:size|keep_videos:on|keep_videos:off) ;;
+    *) err "That setting is not valid" ;;
+  esac
+  put "$1" "$2"
+  case "$1" in mount|sound) drop "$D/state/bind_needed"; deploy ;; esac
+  ok
+}
+
+init() {
+  mkdir -p "$D/state" "$D/thumbs" "$TP" "$WEB/cache" "$WEB/thumbs"
+  [ -f "$CONF" ] || echo "mount=auto" > "$CONF"
+  touch "$D/favs" "$D/sources" "$D/targets"
+  if [ -d "$SD" ]; then
+    mkdir -p "$LIB" "$VID" "$BAK" "$EXP" 2>/dev/null
+    [ -f "$VID/.nomedia" ] || true > "$VID/.nomedia" 2>/dev/null
+  fi
+}
+
+# ---- names: one plain file name, no paths, no control characters
+clean_name() { printf '%s' "$1" | tr -d '\000-\037\177/\\:*?"<>|' | sed 's/^[. ]*//;s/[. ]*$//' | cut -c1-80; }
+lib_file() {
+  case "$1" in ''|.*|*/*|*"$NL"*|*"$TAB"*) err "That animation name is not valid" ;; esac
+  F="$LIB/$1.zip"; [ -f "$F" ] || err "That animation is no longer in the folder"
+}
+unique() { _n="$1"; _i=2; while [ -e "$2/$_n.$3" ]; do _n="$1 $_i"; _i=$((_i + 1)); done; printf '%s\n' "$_n"; }
+
+# ---- where Android looks for the animation
+MEDIA_DIRS="/product/media /system/media /system_ext/media /system/product/media /oem/media /vendor/media /odm/media /my_product/media /my_product/media/bootanimation /apex/com.android.bootanimation/etc"
+ANIM_NAMES="bootanimation.zip bootanimation-dark.zip bootanimation01.zip bootanimation02.zip bootanimation03.zip bootanimation04.zip"
+targets() {
+  {
+    for _d in $MEDIA_DIRS; do
+      # /system/product is usually the same folder as /product
+      [ "$_d" = /system/product/media ] && [ -d "$R/product/media" ] && continue
+      for _n in $ANIM_NAMES; do [ -f "$R$_d/$_n" ] && echo "$_d/$_n"; done
+    done
+    cat "$D/targets" 2>/dev/null
+  } | awk 'NF && !s[$0]++'
+}
+mod_path() { # where a root manager expects the replacement for $1, empty when it cannot do that folder
+  case "$1" in
+    /system/*) echo "system/${1#/system/}" ;;
+    /product/*|/system_ext/*|/vendor/*) echo "system$1" ;;
+  esac
+}
+theme_ok() {
+  [ -d "$R/data/system/theme" ] || return 1
+  for _f in "$R/system/bin/bootanimation" "$R"/system/lib64/libbootanimation*.so "$R"/system_ext/lib64/libbootanimation*.so; do
+    [ -f "$_f" ] && grep -q 'theme/boots' "$_f" 2>/dev/null && return 0
+  done
+  return 1
+}
+ends() { { head -c 65536 "$1"; tail -c 65536 "$1"; } | md5sum; }
+same() { [ -f "$1" ] && [ -f "$ACTIVE" ] && [ "$(size "$1")" = "$(size "$ACTIVE")" ] && [ "$(ends "$1")" = "$(ends "$ACTIVE")" ]; }
+label() { chmod 0644 "$1" 2>/dev/null; chown 0:0 "$1" 2>/dev/null; chcon u:object_r:system_file:s0 "$1" 2>/dev/null; }
+
+theme_label() { chown system_theme:system_theme "$1" 2>/dev/null; chmod "$2" "$1" 2>/dev/null; chcon u:object_r:theme_data_file:s0 "$1" 2>/dev/null; }
+theme_swap() { # put file $1 in the theme folder in one step
+  cp "$1" "$THEME/.pmvb.tmp" && [ "$(size "$1")" = "$(size "$THEME/.pmvb.tmp")" ] && theme_label "$THEME/.pmvb.tmp" 0644 && mv -f "$THEME/.pmvb.tmp" "$THEME/bootanimation.zip" || { drop "$THEME/.pmvb.tmp"; return 1; }
+}
+theme_is_ours() { [ -f "$D/state/theme_ours" ] && [ -f "$THEME/bootanimation.zip" ] && [ "$(ends "$THEME/bootanimation.zip")" = "$(cat "$D/state/theme_ours")" ]; }
+theme_clear() { # put back whatever theme animation was there before
+  [ -f "$D/state/theme_ours" ] || return 0
+  if theme_is_ours; then
+    if [ -f "$D/state/theme_before.zip" ]; then theme_swap "$D/state/theme_before.zip" || { log "theme: storage is full, the old animation is kept in $D/state/theme_before.zip"; return 1; }
+    else drop "$THEME/bootanimation.zip"; fi
+  fi
+  drop "$D/state/theme_ours"; drop "$D/state/theme_before.zip" "$GUARD"   # in this order, so a stop in between loses nothing
+}
+theme_put() {
+  [ -d "$THEME" ] || { mkdir -p "$THEME" || return 1; theme_label "$THEME" 0775; }
+  if ! theme_is_ours; then # someone else's file: keep a copy to put back later
+    drop "$D/state/theme_ours"
+    if [ -f "$THEME/bootanimation.zip" ]; then cp "$THEME/bootanimation.zip" "$D/state/theme_before.tmp" && mv -f "$D/state/theme_before.tmp" "$D/state/theme_before.zip" || { drop "$D/state/theme_before.tmp"; return 1; }
+    else drop "$D/state/theme_before.zip"; fi
+  fi
+  ends "$ACTIVE" > "$D/state/theme_next"
+  if ! same "$THEME/bootanimation.zip"; then theme_swap "$ACTIVE" || return 1; fi
+  mv -f "$D/state/theme_next" "$D/state/theme_ours"
+  # Module scripts do not run while a module is off, so a small guard outside it undoes the theme file.
+  mkdir -p "${GUARD%/*}"
+  { echo '#!/system/bin/sh'
+    echo "# Added by Primal's Modern Video To Bootanimation. Restores the theme boot animation if the module is off or gone."
+    echo "M=\"$MOD\"; D=\"$D\"; T=\"$THEME/bootanimation.zip\""
+    cat <<'G'
+[ -d "$M" ] && [ ! -e "$M/disable" ] && [ ! -e "$M/remove" ] && exit 0
+if [ -f "$D/state/theme_ours" ]; then
+  if [ -f "$D/state/theme_before.zip" ]; then
+    cp "$D/state/theme_before.zip" "$T.pmvb" || exit 0
+    chown system_theme:system_theme "$T.pmvb"; chmod 0644 "$T.pmvb"; chcon u:object_r:theme_data_file:s0 "$T.pmvb"; mv -f "$T.pmvb" "$T"
+  else rm -f "${T:?}"; fi
+  mv -f "$D/state/theme_ours" "$D/state/theme_undone"
+fi
+exit 0
+G
+  } > "$GUARD"
+  chmod 0755 "$GUARD"
+}
+
+deploy() { # make the next boot use the active animation (or the stock one when none is set)
+  _mode="$(get mount auto)"
+  drop "$MOD/system" "$MOD/system.prop"
+  if [ ! -f "$ACTIVE" ]; then theme_clear; log "deploy: stock animation"; return 0; fi
+  label "$ACTIVE"
+  if [ "$_mode" = mount ] || { [ "$_mode" = auto ] && [ ! -f "$D/state/bind_needed" ]; }; then
+    { targets; [ -n "$(targets)" ] || echo /system/media/bootanimation.zip; } | while IFS= read -r _t; do
+      _p="$(mod_path "$_t")"; [ -n "$_p" ] || continue
+      mkdir -p "$MOD/${_p%/*}"
+      ln -f "$ACTIVE" "$MOD/$_p" 2>/dev/null || cp -f "$ACTIVE" "$MOD/$_p"
+      label "$MOD/$_p"
+    done
+    [ -d "$MOD/system" ] && chcon -R u:object_r:system_file:s0 "$MOD/system" 2>/dev/null
+  fi
+  if theme_ok && { [ "$_mode" = auto ] || [ "$_mode" = theme ]; }; then theme_put || log "deploy: theme folder could not be written"; else theme_clear; fi
+  if [ "$(get sound on)" = on ] && "$PMZ" list "$ACTIVE" 2>/dev/null | grep -q '/audio\.wav$'; then
+    echo "persist.sys.bootanim.play_sound=1" > "$MOD/system.prop"
+  fi
+  log "deploy: $(cat "$D/active.name" 2>/dev/null) mode=$_mode"
+}
+bind_all() { # $1=all: every target, $1=rest: only the ones that do not show our file yet
+  [ -f "$ACTIVE" ] || return 0
+  label "$ACTIVE"
+  targets | while IFS= read -r _t; do
+    [ "$1" = rest ] && same "$R$_t" && continue
+    if mount -o bind "$ACTIVE" "$R$_t" 2>/dev/null; then log "bind: $_t"; else log "bind failed: $_t"; fi
+  done
+}
+
+mod_stale() { # 1 when the module folder does not hold the active animation, for example after an update
+  case "$(get mount auto)" in mount) ;; auto) [ -f "$D/state/bind_needed" ] && return 0 ;; *) return 0 ;; esac
+  targets | while IFS= read -r _t; do _p="$(mod_path "$_t")"; [ -z "$_p" ] || same "$MOD/$_p" || { echo 1; break; }; done
+}
+
+# ---- boot stages
+boot_early() { # must be quick, it holds up the boot
+  mkdir -p "$D/state"
+  _lim="$(get guard 3)"; _n="$(cat "$D/state/boots" 2>/dev/null)"; isint "$_n" || _n=0
+  _n=$((_n + 1)); echo "$_n" > "$D/state/boots"; fsync "$D/state/boots" 2>/dev/null
+  if [ "$_lim" != 0 ] && [ "$_n" -gt "$_lim" ] && [ -f "$ACTIVE" ]; then
+    cp -f "$D/active.name" "$D/state/tripped" 2>/dev/null
+    drop "$ACTIVE" "$D/active.name"; put random off; deploy
+    log "guard: $_lim boots did not finish, stock animation restored"
+    return 0
+  fi
+  drop "$D/lock"
+  if [ ! -f "$ACTIVE" ]; then { [ -e "$MOD/system" ] || [ -f "$D/state/theme_ours" ]; } && deploy; return 0; fi
+  if [ -f "$D/state/theme_undone" ]; then drop "$D/state/theme_undone" "$D/state/theme_before.zip"; deploy; elif [ "$(mod_stale)" = 1 ]; then deploy; fi
+  case "$(get mount auto)" in bind) bind_all all ;; auto) [ -f "$D/state/bind_needed" ] && bind_all all ;; esac
+  return 0
+}
+boot_mounted() { # KernelSU and APatch run this right after they mounted the modules
+  [ "$(get mount auto)" = auto ] && bind_all rest
+  return 0
+}
+boot_late() {
+  _i=0
+  while [ "$(prop sys.boot_completed)" != 1 ] && [ "$_i" -lt 150 ]; do sleep 2; _i=$((_i + 1)); done
+  [ "$(prop sys.boot_completed)" = 1 ] || { log "boot did not finish within 5 minutes"; return 0; }
+  echo 0 > "$D/state/boots"
+  _i=0; while [ ! -d "$SD/Android" ] && [ "$_i" -lt 60 ]; do sleep 5; _i=$((_i + 1)); done   # storage opens at the first unlock
+  init; lock
+  if [ -f "$ACTIVE" ]; then
+    theme_ok && [ -f "$D/state/theme_ours" ] && theme_put
+    _miss=0; targets > "$TP/tg"
+    while IFS= read -r _t; do same "$R$_t" || _miss=1; done < "$TP/tg"
+    [ -s "$TP/tg" ] || _miss=2
+    [ -f "$D/state/theme_ours" ] && same "$THEME/bootanimation.zip" && _miss=0   # HyperOS plays this one first
+    case "$_miss" in 0) echo ok ;; 1) echo missing ;; *) echo unknown ;; esac > "$D/state/mounted"
+    if [ "$_miss" = 1 ] && [ "$(get mount auto)" = auto ] && [ ! -f "$D/state/bind_needed" ]; then
+      true > "$D/state/bind_needed"; deploy; log "mounting: the root manager did not mount the animation, bind mounts from the next boot"
+    fi
+  fi
+  if [ -f "$JOB/pid" ] && ! job_running; then job_clean; state failed 0 "The phone restarted during the last build. Nothing was changed."; fi
+  preview_clear_
+  random_next
+  log "boot finished"
+}
+random_next() {
+  _r="$(get random off)"; [ "$_r" = off ] && return 0
+  { if [ "$_r" = fav ]; then while IFS= read -r _n; do [ -f "$LIB/$_n.zip" ] && echo "$_n"; done < "$D/favs"
+    else for _f in "$LIB"/*.zip; do [ -f "$_f" ] && { _f="${_f##*/}"; echo "${_f%.zip}"; }; done; fi; } > "$TP/pool"
+  _cur="$(cat "$D/active.name" 2>/dev/null)"
+  [ "$(wc -l < "$TP/pool")" -gt 1 ] && without "$_cur" "$TP/pool"
+  _c="$(wc -l < "$TP/pool")"; [ "$_c" -gt 0 ] || return 0
+  _x="$(od -An -N3 -tu4 /dev/urandom | tr -d ' ')"
+  _n="$(sed -n "$((_x % _c + 1))p" "$TP/pool")"
+  ( apply "$_n" ) >/dev/null && log "random: next boot plays $_n"
+}
+
+# ---- checking and preparing a zip
+desc_clean() { sed "1s/^$BOM//" | tr -d '\r' | grep -v '^[[:space:]]*$'; }
+desc_check() { # $1 = desc file, $2 = "pmz list" output. Sets W H FPS
+  read -r _a _b _c _d _e _f _rest < "$1"
+  if [ "$_a" = g ]; then W="$_b"; H="$_c"; FPS="$_f"; else W="$_a"; H="$_b"; FPS="$_c"; fi
+  { isint "$W" && isint "$H" && isint "$FPS" && [ "$W" -gt 0 ] && [ "$H" -gt 0 ] && [ "$FPS" -gt 0 ]; } || { WHY="its settings file (desc.txt) starts with an unreadable line"; return 1; }
+  _parts="$(awk 'NR>1 && $1 ~ /^[pcf]$/ {print $4}' "$1")"
+  [ -n "$_parts" ] || { WHY="it has no parts to play"; return 1; }
+  for _p in $(printf '%s\n' "$_parts" | sort -u); do
+    case "$_p" in .*|*[!A-Za-z0-9._-]*) WHY="it has an odd folder name inside"; return 1 ;; esac
+    awk -F'\t' -v p="$_p/" 'index($3,p)==1 && tolower($3) ~ /\.(png|jpe?g|webp)$/ {f=1} END{exit !f}' "$2" || { WHY="the folder $_p has no pictures"; return 1; }
+  done
+}
+pmz_why() { sed 's/^pmz: //' "$1"; }
+prep() { # $1 zip in, $2 zip out: checked, stored without compression, clean desc.txt
+  _t="$TP/prep"; drop "$_t"; mkdir -p "$_t"
+  "$PMZ" list "$1" > "$_t/list" 2>"$_t/e" || { WHY="$(pmz_why "$_t/e")"; return 1; }
+  "$PMZ" cat "$1" desc.txt > "$_t/raw" 2>/dev/null || { WHY="there is no desc.txt inside, so it is not a boot animation"; return 1; }
+  desc_clean < "$_t/raw" > "$_t/desc"
+  desc_check "$_t/desc" "$_t/list" || return 1
+  if cmp -s "$_t/raw" "$_t/desc" && ! grep -qv "^0$TAB" "$_t/list"; then
+    cp "$1" "$2" || { WHY="storage is full"; drop "$2" "$_t"; return 1; }
+  else
+    "$PMZ" unpack "$1" "$_t/x" "$MAX_UNPACK" 2>"$_t/e" && cp "$_t/desc" "$_t/x/desc.txt" && "$PMZ" pack "$_t/x" "$2" 2>"$_t/e" || { WHY="$(pmz_why "$_t/e")"; drop "$2" "$_t"; return 1; }
+  fi
+  drop "$_t"
+}
+first_frame() { # name of a picture about 40% into the zip
+  "$PMZ" list "$1" 2>/dev/null | awk -F'\t' 'tolower($3) ~ /\.(png|jpe?g|webp)$/ && $2>0 {a[n++]=$3} END{if(n) print a[int(n*0.4)]}'
+}
+thumb() { # $1 zip, $2 name
+  _k="$(key "$2-$(size "$1")")"
+  if [ ! -s "$D/thumbs/$_k.jpg" ]; then
+    _p="$(first_frame "$1")"; [ -n "$_p" ] || return 1
+    "$PMZ" cat "$1" "$_p" > "$TP/th" 2>/dev/null
+    "$FF" -nostdin -v error -y -i "$TP/th" -frames:v 1 -vf "scale=240:-2" -q:v 5 -f mjpeg "$TP/th.jpg" 2>/dev/null && mv -f "$TP/th.jpg" "$D/thumbs/$_k.jpg"
+    drop "$TP/th"
+  fi
+  [ -s "$D/thumbs/$_k.jpg" ] && { [ -s "$WEB/thumbs/$_k.jpg" ] || cp "$D/thumbs/$_k.jpg" "$WEB/thumbs/$_k.jpg"; echo "$_k"; }
+}
+
+# ---- library
+lib_list() {
+  init; ok
+  _act="$(cat "$D/active.name" 2>/dev/null)"
+  for _f in "$LIB"/*.zip; do
+    [ -f "$_f" ] || continue
+    _n="${_f##*/}"; _n="${_n%.zip}"
+    case "$_n" in *"$TAB"*|*"$NL"*) continue ;; esac
+    "$PMZ" cat "$_f" desc.txt 2>/dev/null | desc_clean | head -n 1 > "$TP/l1"
+    _a=""; _b=""; _c=""; _d=""; _e=""; _g=""; read -r _a _b _c _d _e _g _rest < "$TP/l1"
+    if [ "$_a" = g ]; then _w="$_b"; _h="$_c"; _r="$_g"; else _w="$_a"; _h="$_b"; _r="$_c"; fi
+    isint "$_w" && isint "$_h" && isint "$_r" || { _w=0; _h=0; _r=0; }
+    _k="$(key "$_n-$(size "$_f")")"; [ -s "$WEB/thumbs/$_k.jpg" ] || { [ -s "$D/thumbs/$_k.jpg" ] && cp "$D/thumbs/$_k.jpg" "$WEB/thumbs/" || _k=""; }
+    grep -qxF -- "$_n" "$D/favs" && _fv=1 || _fv=0
+    [ "$_n" = "$_act" ] && _ac=1 || _ac=0
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_n" "$(size "$_f")" "$(stat -c %Y "$_f")" "$_w" "$_h" "$_r" "$_fv" "$_ac" "$_k"
+  done
+}
+apply() {
+  init; lib_file "$1"; stock_backup
+  prep "$F" "$TP/new.zip" || err "This animation cannot be used: $WHY"
+  mv -f "$TP/new.zip" "$ACTIVE" && printf '%s\n' "$1" > "$D/active.name" || err "Could not save the animation. Is storage full?"
+  drop "$D/state/tripped" "$D/state/mounted"
+  deploy; ok
+}
+unset_active() { init; drop "$ACTIVE" "$D/active.name" "$D/state/tripped" "$D/state/mounted"; put random off; deploy; ok; }
+fav() { lib_file "$1"; if [ "$2" = 1 ]; then grep -qxF -- "$1" "$D/favs" || printf '%s\n' "$1" >> "$D/favs"; else without "$1" "$D/favs"; fi; ok; }
+rename_anim() {
+  lib_file "$1"; _new="$(clean_name "$2")"; [ -n "$_new" ] || err "Type a name first"
+  [ "$_new" = "$1" ] && { ok; return; }
+  [ -e "$LIB/$_new.zip" ] && err "There is already an animation with that name"
+  mv "$F" "$LIB/$_new.zip" || err "Could not rename it"
+  if grep -qxF -- "$1" "$D/favs"; then without "$1" "$D/favs"; printf '%s\n' "$_new" >> "$D/favs"; fi
+  [ "$(cat "$D/active.name" 2>/dev/null)" = "$1" ] && printf '%s\n' "$_new" > "$D/active.name"
+  thumb "$LIB/$_new.zip" "$_new" >/dev/null; ok
+}
+delete_anim() {
+  lib_file "$1"; [ "$(cat "$D/active.name" 2>/dev/null)" = "$1" ] && err "This animation is in use. Pick another one or go back to stock first."
+  _k="$(key "$1-$(size "$F")")"; drop "$F"; [ -e "$F" ] && err "Could not delete it"
+  drop "$D/thumbs/$_k.jpg" "$WEB/thumbs/$_k.jpg"; without "$1" "$D/favs"; ok
+}
+into_lib() { # $1 finished zip, $2 name. Sets NAME
+  mkdir -p "$LIB"; NAME="$(unique "$2" "$LIB" zip)"
+  cp "$1" "$LIB/.part.tmp" && mv -f "$LIB/.part.tmp" "$LIB/$NAME.zip" || { drop "$LIB/.part.tmp"; return 1; }
+  thumb "$LIB/$NAME.zip" "$NAME" >/dev/null; return 0
+}
+import_zip() { # $1 path, $2 name
+  init; [ -f "$1" ] || err "That file is gone"
+  _nm="$(clean_name "${2:-$(basename "$1" .zip)}")"; [ -n "$_nm" ] || _nm="Animation"
+  prep "$1" "$TP/new.zip" || err "This file cannot be used: $WHY"
+  into_lib "$TP/new.zip" "$_nm" || { drop "$TP/new.zip"; err "Could not save it. Is storage full?"; }
+  drop "$TP/new.zip"; ok; printf '%s\n' "$NAME"
+}
+
+# ---- preview: unpack into the page's own folder, the page plays it
+preview_clear_() { drop "$WEB"/cache/pv*; }
+preview() { # $1 = library name, or @tmp for the last download
+  init; preview_clear_
+  if [ "$1" = @tmp ]; then F="$D/tmp/dl.zip"; [ -f "$F" ] || err "The download is gone"; else lib_file "$1"; fi
+  "$PMZ" list "$F" > "$TP/pl" 2>"$TP/e" || err "Cannot read it: $(pmz_why "$TP/e")"
+  "$PMZ" cat "$F" desc.txt 2>/dev/null | desc_clean > "$TP/pd"
+  [ -s "$TP/pd" ] || err "There is no desc.txt inside, so it is not a boot animation"
+  desc_check "$TP/pd" "$TP/pl" || err "Cannot play it: $WHY"
+  _o="pv$(date +%s)$$"
+  "$PMZ" unpack "$F" "$WEB/cache/$_o" "$MAX_UNPACK" 2>"$TP/e" || { preview_clear_; err "Cannot unpack it: $(pmz_why "$TP/e")"; }
+  chmod -R a+rX "$WEB/cache/$_o" 2>/dev/null
+  ok; echo "dir$TAB$_o"; echo "size$TAB$(size "$F")"
+  sed "s/^/desc$TAB/" "$TP/pd"
+  awk -F'\t' 'tolower($3) ~ /\.(png|jpe?g|webp)$/ {print "file\t" $3} $3 ~ /\/trim\.txt$/ {print "trim\t" $3} $3 ~ /\/audio\.wav$/ {print "audio\t" $3}' "$TP/pl" | sort
+}
+
+# ---- downloads (only ever started from the Browse screen)
+url_ok() { case "$1" in *[[:space:]\"\\]*|-*) return 1 ;; http://?*|https://?*) return 0 ;; esac; return 1; }
+download() { # $1 url $2 file $3 max bytes
+  url_ok "$1" || { WHY="that web address is not valid"; return 1; }
+  drop "$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --proto '=http,https' --proto-redir '=http,https' --connect-timeout 15 -m 900 --max-filesize "$3" -A "PrimalModernBootanimation" -o "$2" -- "$1" 2>"$TP/e"; _rc=$?
+    case "$_rc" in 0) ;; 6|7|28) WHY="no connection to the site" ;; 22) WHY="the site says the file is not there" ;; 60|35) WHY="the site's certificate could not be checked" ;; 63) WHY="the file is too big" ;; *) WHY="the download failed ($_rc)" ;; esac
+    [ "$_rc" = 0 ] || { drop "$2"; return 1; }
+  else
+    _w=""; for _b in "$ADB/ksu/bin/busybox" "$ADB/ap/bin/busybox" "$ADB/magisk/busybox"; do [ -x "$_b" ] && { _w="$_b"; break; }; done
+    [ -n "$_w" ] || { WHY="this phone has no download tool (curl)"; return 1; }
+    "$_w" wget -q -T 20 -O "$2" "$1" 2>/dev/null || { drop "$2"; WHY="the download failed"; return 1; }
+  fi
+  [ -s "$2" ] && [ "$(size "$2")" -le "$3" ] || { drop "$2"; WHY="the file is empty or too big"; return 1; }
+}
+
+# ---- videos
+in_storage() { case "$1/" in */../*) return 1 ;; "$R"/sdcard/*|"$R"/storage/*|"$SD"/*) return 0 ;; esac; return 1; }
+file_ok() { in_storage "$1" || err "Pick a file from your phone's storage"; case "$1" in *"$NL"*|*"$TAB"*) err "That file name is not supported" ;; esac; [ -f "$1" ] || err "That file is gone"; }
+BADVID="This video cannot be read. MP4 (H.264 or HEVC) works. AV1 does not."
+probe_() { # sets DUR VW VH VFPS AUD
+  "$FF" -nostdin -hide_banner -i "$1" > "$TP/probe" 2>&1
+  DUR="$(sed -n 's/^ *Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\),.*/\1 \2 \3/p' "$TP/probe" | head -n 1 | awk '{printf "%.3f", $1*3600+$2*60+$3}')"
+  _v="$(grep ' Video: ' "$TP/probe" | grep -v 'attached pic' | head -n 1)"
+  _s="$(printf '%s' "$_v" | sed -n 's/.*[ ,]\([1-9][0-9]*x[1-9][0-9]*\)[ ,].*/\1/p')"
+  VW="${_s%x*}"; VH="${_s#*x}"
+  VFPS="$(printf '%s' "$_v" | sed -n 's/.* \([0-9.]*\) fps.*/\1/p')"; [ -n "$VFPS" ] || VFPS="$(printf '%s' "$_v" | sed -n 's/.* \([0-9.]*\) tbr.*/\1/p')"; isnum "$VFPS" || VFPS=30
+  grep -q ' Audio: ' "$TP/probe" && AUD=1 || AUD=0
+  if grep -qE 'rotation of -?(90|270)' "$TP/probe"; then _s="$VW"; VW="$VH"; VH="$_s"; fi
+  isint "$VW" && isint "$VH" && isnum "$DUR" && yes "$DUR>0.03"
+}
+probe() { init; file_ok "$1"; probe_ "$1" || err "$BADVID"; ok; printf '%s\t%s\t%s\t%s\t%s\n' "$DUR" "$VW" "$VH" "$VFPS" "$AUD"; }
+strip() { # small pictures of the whole video on one sheet, for the timeline
+  init; file_ok "$1"; probe_ "$1" || err "$BADVID"
+  drop "$WEB"/cache/strip*; _o="strip$(date +%s)$$.jpg"; _sk=""; yes "$DUR>90" && _sk="-skip_frame nokey"
+  # shellcheck disable=SC2086
+  "$FF" -nostdin -v error -y $_sk -i "$1" -an -sn -vf "fps=$(calc "48/$DUR"),scale=200:-2,tile=8x6" -frames:v 1 -q:v 5 "$WEB/cache/$_o" 2>"$TP/e" && [ -s "$WEB/cache/$_o" ] || err "$BADVID"
+  chmod 0644 "$WEB/cache/$_o"; ok; echo "$_o"
+}
+ls_dir() { # folders and usable files. $1 folder, $2 video|zip
+  _d="${1:-$SD}"; in_storage "$_d" || err "Only phone storage can be browsed"
+  [ -d "$_d" ] || err "That folder is gone"
+  ok; echo "at$TAB$_d"
+  for _f in "$_d"/*; do
+    [ -e "$_f" ] || continue; _n="${_f##*/}"; case "$_n" in *"$TAB"*|*"$NL"*) continue ;; esac
+    if [ -d "$_f" ]; then echo "d$TAB$_n"; continue; fi
+    _e="$(printf '%s' "${_n##*.}" | tr 'A-Z' 'a-z')"
+    case "$2:$_e" in video:mp4|video:mkv|video:webm|video:mov|video:m4v|video:3gp|video:avi|video:ts|zip:zip) printf 'f\t%s\t%s\t%s\n' "$_n" "$(size "$_f")" "$(stat -c %Y "$_f")" ;; esac
+  done
+}
+videos() { # newest videos from the usual folders
+  init; ok
+  for _d in "$VID" "$SD/Download" "$SD/Movies" "$SD/DCIM" "$SD/Pictures"; do
+    [ -d "$_d" ] && find "$_d" -maxdepth 3 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.mov' -o -iname '*.m4v' -o -iname '*.3gp' \) 2>/dev/null
+  done | head -n 400 | while IFS= read -r _f; do case "$_f" in *"$TAB"*) ;; *) printf '%s\t%s\t%s\n' "$(stat -c %Y "$_f")" "$(size "$_f")" "$_f" ;; esac; done | sort -rn | head -n 60
+}
+
+# ---- building (runs on its own, so closing the app does not stop it)
+state() { echo "$1|$2|$3" > "$JOB/state.tmp" && mv -f "$JOB/state.tmp" "$JOB/state"; }
+job_clean() { drop "$JOB/work" "$JOB/pid" "$JOB/progress" "$JOB/out.zip" "$JOB/out.mp4" "$JOB/spec"; }
+job_running() { _p="$(cat "$JOB/pid" 2>/dev/null)"; isint "$_p" && [ -d "/proc/$_p" ] && tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q 'pmvb'; }
+job_new() { init; mkdir -p "$JOB"; job_running && err "Another build is still running"; job_clean; }
+launch() { # $1 job type. The spec is already written.
+  drop "$JOB/cancel"; state running 0 "Starting"
+  if command -v setsid >/dev/null 2>&1; then setsid sh "$0" _job "$1" </dev/null >/dev/null 2>&1 & else nohup sh "$0" _job "$1" </dev/null >/dev/null 2>&1 & fi
+  echo $! > "$JOB/pid"
+}
+free_mb() { df -k "$1" 2>/dev/null | awk 'NR>1 && NF>3 {v=$(NF-2)} END{printf "%d", v/1024}'; }
+size_ok() { isint "$1" && isint "$2" && [ "$1" -ge 64 ] && [ "$2" -ge 64 ] && [ "$1" -le 4096 ] && [ "$2" -le 4096 ] || err "Width and height must be between 64 and 4096"; }
+build() {
+  job_new
+  src=""; name=""; w=""; h=""; dw=""; dh=""; fps=30; fit=fill; fx=0.5; fy=0.5; start=0; end=0; rot=0; flip=none; mode=once; times=2; ls=0; le=0; outro=0; audio=0
+  for _a in "$@"; do
+    _v="${_a#*=}"
+    case "$_a" in
+      src=*) src="$_v" ;; name=*) name="$(clean_name "$_v")" ;;
+      w=*|h=*|dw=*|dh=*|times=*|rot=*) isint "$_v" || err "A number is not valid"; eval "${_a%%=*}=$_v" ;;
+      fps=*|fx=*|fy=*|start=*|end=*|ls=*|le=*) isnum "$_v" || err "A number is not valid"; eval "${_a%%=*}=$_v" ;;
+      fit=fill|fit=fit|fit=stretch) fit="$_v" ;;
+      flip=none|flip=h|flip=v|flip=hv) flip="$_v" ;;
+      mode=once|mode=times|mode=loop) mode="$_v" ;;
+      outro=0|outro=1|audio=0|audio=1) eval "${_a%%=*}=$_v" ;;
+      *) err "Unknown option" ;;
+    esac
+  done
+  file_ok "$src"; probe_ "$src" || err "$BADVID"
+  size_ok "$w" "$h"; w=$((w / 2 * 2)); h=$((h / 2 * 2))
+  # dw x dh is the size on screen. Android stretches the pictures to it, so they can be smaller than the screen.
+  dw="${dw:-$w}"; dh="${dh:-$h}"; size_ok "$dw" "$dh"
+  fps="$(awk "BEGIN{printf \"%d\", $fps+0.5}")"; [ "$fps" -ge 1 ] && [ "$fps" -le 120 ] || err "Frame rate must be between 1 and 120"
+  case "$rot" in 0|90|180|270) ;; *) err "Rotation is not valid" ;; esac
+  [ "$times" -ge 1 ] && [ "$times" -le 20 ] || err "It can play 1 to 20 times"
+  yes "$fx<=1 && $fy<=1" || err "The crop position is not valid"
+  yes "$end<=0 || $end>$DUR" && end="$DUR"
+  yes "$end-$start>=0.1" || err "The end must be after the start"
+  if [ "$mode" = loop ]; then yes "$ls>=$start-0.01 && $le<=$end+0.01 && $le-$ls>=0.1" || err "The looped section must be inside the trimmed part"; fi
+  _n="$(awk "BEGIN{printf \"%d\", ($end-$start)*$fps}")"; [ "$_n" -le 4000 ] || err "That is $_n frames, and 4000 is the limit. Trim it or lower the frame rate."
+  [ "$(free_mb "$D")" -ge 300 ] || err "Less than 300 MB is free. Make some room first."
+  [ -n "$name" ] || name="$(clean_name "$(basename "${src%.*}")")"; [ -n "$name" ] || name="Animation"
+  for _k in w h dw dh fps fit fx fy start end rot flip mode times ls le outro audio; do eval "echo $_k=\$$_k"; done > "$JOB/spec"
+  printf '%s\n' "$src" > "$JOB/src"; printf '%s\n' "$name" > "$JOB/name"
+  launch build; log "build: $name ${w}x$h $fps fps $mode"; ok
+}
+stopped() { [ -f "$JOB/cancel" ]; }
+fail() { job_clean; if stopped; then state cancelled 0 "Stopped. Nothing was changed."; else state failed 0 "$1"; log "build failed: $1"; fi; exit 1; }
+run_ff() { # $1 from% $2 to% $3 expected frames, then ffmpeg arguments
+  _lo="$1"; _hi="$2"; _ex="$3"; shift 3; true > "$JOB/progress"
+  "$FF" -nostdin -v error -y -progress "$JOB/progress" "$@" 2>"$JOB/err" & _fp=$!
+  while kill -0 "$_fp" 2>/dev/null; do
+    stopped && { kill "$_fp" 2>/dev/null; wait "$_fp" 2>/dev/null; return 1; }
+    _fr="$(sed -n 's/^frame=//p' "$JOB/progress" | tail -n 1)"; isint "$_fr" || _fr=0
+    [ "$_ex" -gt 0 ] && state running "$(awk "BEGIN{p=$_fr/$_ex; if(p>1)p=1; printf \"%d\", $_lo+($_hi-$_lo)*p}")" "$MSG"
+    sleep 0.5 2>/dev/null || sleep 1
+  done
+  wait "$_fp"
+}
+finish_zip() { # $1 folder to pack, $2 name
+  state running 86 "Packing"
+  "$PMZ" pack "$1" "$JOB/out.zip" 2>"$JOB/err" || fail "Could not pack it: $(pmz_why "$JOB/err")"
+  stopped && fail; drop "$JOB/work"; state running 92 "Saving to your folder"
+  into_lib "$JOB/out.zip" "$2" || fail "Could not save it. Is storage full?"
+}
+seg() { # $1 part name $2 from $3 to: pictures, and sound when asked
+  _part="$W_/$1"; _len="$(calc "$3-$2")"; mkdir -p "$_part"
+  _want="$(awk "BEGIN{n=int($_len*$fps+0.5); print (n<1)?1:n}")"; _pe="$(awk "BEGIN{printf \"%d\", $PC+80*$_len/($end-$start)}")"
+  run_ff "$PC" "$_pe" "$_want" -ss "$2" -i "$src" -t "$_len" -an -sn -dn -map 0:v:0 -vf "$VF" -frames:v "$_want" -q:v 3 -start_number 0 "$_part/%05d.jpg" || fail "The video could not be converted: $(tail -n 1 "$JOB/err" | cut -c1-140)"
+  PC="$_pe"
+  [ -f "$_part/00000.jpg" ] || fail "No pictures came out of that part of the video"
+  if [ "$audio" = 1 ] && [ "$AUD" = 1 ]; then
+    "$FF" -nostdin -v error -y -ss "$2" -i "$src" -t "$_len" -vn -map 0:a:0 -ac 2 -ar 44100 -c:a pcm_s16le "$_part/audio.wav" 2>/dev/null || drop "$_part/audio.wav"
+  fi
+}
+hold() { # keep the last picture on screen until Android is ready
+  mkdir -p "$W_/hold"; cp "$(ls "$W_/$1"/*.jpg | tail -n 1)" "$W_/hold/00000.jpg"; echo "p 0 0 hold" >> "$W_/desc.txt"
+}
+keep_video() { # a copy of the used video in the Videos folder
+  [ "$(get keep_videos on)" = on ] || return 0
+  case "$src" in "$VID"/*) return 0 ;; esac
+  _b="${src##*/}"; [ -f "$VID/$_b" ] && [ "$(size "$VID/$_b")" = "$(size "$src")" ] && return 0
+  mkdir -p "$VID"; [ -e "$VID/$_b" ] && _b="$(unique "${_b%.*}" "$VID" "${_b##*.}").${_b##*.}"
+  cp "$src" "$VID/$_b" 2>/dev/null || { drop "$VID/$_b"; log "the video was not copied (storage full?)"; }
+}
+job_build() {
+  while IFS='=' read -r _k _v; do eval "$_k=\$_v"; done < "$JOB/spec"
+  src="$(cat "$JOB/src")"; name="$(cat "$JOB/name")"; probe_ "$src" || fail "The video is gone or cannot be read"
+  W_="$JOB/work"; drop "$W_"; mkdir -p "$W_"; MSG="Making the frames"; PC=2; VF=""
+  case "$rot" in 90) VF="transpose=1," ;; 180) VF="hflip,vflip," ;; 270) VF="transpose=2," ;; esac
+  case "$flip" in h) VF="${VF}hflip," ;; v) VF="${VF}vflip," ;; hv) VF="${VF}hflip,vflip," ;; esac
+  VF="${VF}fps=$fps,"
+  case "$fit" in
+    fill) VF="${VF}scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h:(iw-ow)*$fx:(ih-oh)*$fy" ;;
+    fit) VF="${VF}scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black" ;;
+    stretch) VF="${VF}scale=$w:$h" ;;
+  esac
+  VF="$VF,setsar=1,format=yuvj420p"
+  echo "$dw $dh $fps" > "$W_/desc.txt"
+  case "$mode" in
+    once|times)
+      [ "$mode" = once ] && times=1
+      seg part0 "$start" "$end"
+      # The same part listed again with a count of 1 lets Android drop frames from memory as it goes.
+      _i=0; while [ "$_i" -lt "$times" ]; do echo "p 1 0 part0" >> "$W_/desc.txt"; _i=$((_i + 1)); done
+      hold part0 ;;
+    loop)
+      if yes "$ls-$start>=0.1"; then seg part0 "$start" "$ls"; echo "p 1 0 part0" >> "$W_/desc.txt"; else ls="$start"; fi
+      seg part1 "$ls" "$le"
+      # A counted loop keeps every frame in memory. Over 400 MB, list it many times instead (about 3 minutes).
+      _fr="$(ls "$W_/part1" | grep -c jpg)"; _i=0
+      if yes "$_fr*$w*$h*4>400000000"; then
+        _reps="$(awk "BEGIN{printf \"%d\", 180/($le-$ls)+1}")"
+        while [ "$_i" -lt "$_reps" ]; do echo "p 1 0 part1"; _i=$((_i + 1)); done >> "$W_/desc.txt"
+        hold part1
+      else echo "p 0 0 part1" >> "$W_/desc.txt"; fi
+      if [ "$outro" = 1 ] && yes "$end-$le>=0.1"; then seg part2 "$le" "$end"; echo "c 1 0 part2" >> "$W_/desc.txt"; fi ;;
+  esac
+  finish_zip "$W_" "$name"; keep_video
+  job_clean; state "done" 100 "$NAME"; log "build done: $NAME"
+}
+fit_anim() { # copy of a library animation that fills a $2 x $3 screen. Android does the scaling, so the pictures stay as they are
+  init; lib_file "$1"; size_ok "$2" "$3"; _t="$TP/fit"; drop "$_t"; mkdir -p "$_t"
+  "$PMZ" list "$F" > "$TP/pl" 2>/dev/null; grep -q '/trim\.txt$' "$TP/pl" && err "This animation uses trimmed frames, which cannot be resized"
+  "$PMZ" unpack "$F" "$_t" "$MAX_UNPACK" 2>"$TP/e" || { drop "$_t"; err "It cannot be resized: $(pmz_why "$TP/e")"; }
+  desc_clean < "$_t/desc.txt" > "$TP/pd"; desc_check "$TP/pd" "$TP/pl" || { drop "$_t"; err "It cannot be resized: $WHY"; }
+  { awk "BEGIN{k=$2/$W; if($3/$H<k)k=$3/$H; printf \"%d %d $FPS\n\", $W*k+0.5, $H*k+0.5}"; sed 1d "$TP/pd"; } > "$_t/desc.txt"
+  "$PMZ" pack "$_t" "$TP/new.zip" 2>"$TP/e" && into_lib "$TP/new.zip" "$1 (fitted)" || { drop "$_t" "$TP/new.zip"; err "Could not save it. Is storage full?"; }
+  drop "$_t" "$TP/new.zip"; ok; printf '%s\n' "$NAME"
+}
+job_unpack() { # library zip $name into work/in, checked. $1 = what fails
+  W_="$JOB/work"; drop "$W_"; mkdir -p "$W_"
+  "$PMZ" unpack "$LIB/$name.zip" "$W_/in" "$MAX_UNPACK" 2>"$JOB/err" || fail "$(pmz_why "$JOB/err")"
+  "$PMZ" list "$LIB/$name.zip" > "$W_/list"; desc_clean < "$W_/in/desc.txt" > "$W_/desc"
+  desc_check "$W_/desc" "$W_/list" || fail "$1: $WHY"
+}
+is_pic() { case "$1" in *.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.webp) return 0 ;; esac; return 1; }
+job_state() {
+  _s="idle|0|"
+  if [ -f "$JOB/state" ]; then
+    _s="$(cat "$JOB/state")"
+    case "$_s" in running*) if ! job_running; then sleep 1; _s="$(cat "$JOB/state")"
+      case "$_s" in running*) job_running || { job_clean; state failed 0 "The build stopped unexpectedly. The phone may have run out of memory."; _s="$(cat "$JOB/state")"; } ;; esac; fi ;; esac
+  fi
+  ok; echo "$_s"
+}
+cancel() { mkdir -p "$JOB"; true > "$JOB/cancel"; ok; }
+
+# ---- export
+export_anim() { # $1 zip|video|module, $2 name
+  init; lib_file "$2"
+  case "$1" in
+    zip) _nm="$(unique "$2" "$EXP" zip)"; cp "$F" "$EXP/$_nm.zip" || { drop "$EXP/$_nm.zip"; err "Could not save it. Is storage full?"; }; ok; echo "$EXP/$_nm.zip" ;;
+    module) export_module "$2" ;;
+    video) job_new; printf '%s\n' "$2" > "$JOB/name"; launch video; ok; echo job ;;
+    *) err "Unknown export type" ;;
+  esac
+}
+job_video() {
+  name="$(cat "$JOB/name")"; MSG="Making the video"; job_unpack "It cannot be exported"; mkdir -p "$W_/seq"
+  grep -q '/trim\.txt$' "$W_/list" && fail "This animation uses trimmed frames, which cannot be exported as a video"
+  awk 'NR>1 && $1 ~ /^[pcf]$/ {n=($2>0)?$2:3; if(n>20)n=20; p=$4; if(p==last){r++; if(r>=20)next}else r=0; last=p; for(i=0;i<n;i++) print p}' "$W_/desc" > "$W_/order"
+  _q=0; _y=""
+  while IFS= read -r _pt; do
+    [ "$_pt" = hold ] && continue
+    for _f in "$W_/in/$_pt"/*; do
+      is_pic "$_f" || continue
+      [ -n "$_y" ] || _y="${_f##*.}"; [ "${_f##*.}" = "$_y" ] || fail "It mixes picture types, so it cannot become a video"
+      ln -s "$_f" "$W_/seq/$(printf %06d "$_q").$_y"; _q=$((_q + 1)); [ "$_q" -ge 6000 ] && break 2
+    done
+  done < "$W_/order"
+  [ "$_q" -gt 0 ] || fail "There is nothing to export"
+  run_ff 5 95 "$_q" -framerate "$FPS" -i "$W_/seq/%06d.$_y" -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p" -c:v libx264 -preset veryfast -crf 19 -movflags +faststart "$JOB/out.mp4" || fail "The video could not be made"
+  _nm="$(unique "$name" "$EXP" mp4)"; cp "$JOB/out.mp4" "$EXP/$_nm.mp4" || { drop "$EXP/$_nm.mp4"; fail "Could not save it. Is storage full?"; }
+  job_clean; state "done" 100 "$EXP/$_nm.mp4"
+}
+export_module() {
+  _m="$TP/mod"; drop "$_m"; mkdir -p "$_m/META-INF/com/google/android"
+  prep "$F" "$_m/bootanimation.zip" || err "This animation cannot be used: $WHY"
+  _s="$(printf '%s' "$1" | tr 'A-Z ' 'a-z-' | tr -cd 'a-z0-9-' | cut -c1-40)"
+  cp "$BIN/update-binary" "$_m/META-INF/com/google/android/update-binary" || err "The module is incomplete. Reinstall it."
+  echo "#MAGISK" > "$_m/META-INF/com/google/android/updater-script"
+  {
+    echo "id=bootanimation-${_s:-custom}"; printf 'name=Boot animation: %s\n' "$1"; echo "version=v1.0"; echo "versionCode=1"
+    echo "author=Made with Primal's Modern Video To Bootanimation"
+    echo "description=Replaces the boot animation. Remove the module to go back to stock."
+  } > "$_m/module.prop"
+  cat > "$_m/customize.sh" <<'C'
+F="$MODPATH/bootanimation.zip"; N=0
+for d in /product/media /system/media /system_ext/media; do
+  for n in bootanimation.zip bootanimation-dark.zip bootanimation01.zip bootanimation02.zip bootanimation03.zip bootanimation04.zip; do
+    [ -f "$d/$n" ] || continue
+    case "$d" in /system/*) t="$MODPATH$d" ;; *) t="$MODPATH/system$d" ;; esac
+    mkdir -p "$t"; cp -f "$F" "$t/$n"; N=$((N + 1)); ui_print "- Replacing $d/$n"
+  done
+done
+[ "$N" = 0 ] && { mkdir -p "$MODPATH/system/media"; cp -f "$F" "$MODPATH/system/media/bootanimation.zip"; ui_print "- No stock animation found, using /system/media"; }
+rm -f "${MODPATH:?}/bootanimation.zip"
+set_perm_recursive "$MODPATH" 0 0 0755 0644; ui_print "- Done. Reboot to see it."
+C
+  _nm="$(unique "$1 (module)" "$EXP" zip)"
+  "$PMZ" pack "$_m" "$TP/mod.zip" 2>/dev/null && cp "$TP/mod.zip" "$EXP/$_nm.zip" || { drop "$TP/mod.zip" "$EXP/$_nm.zip" "$_m"; err "Could not save it. Is storage full?"; }
+  drop "$_m" "$TP/mod.zip"; ok; echo "$EXP/$_nm.zip"
+}
+
+# ---- backups
+stock_backup() { # the stock files are never changed, this is an extra copy
+  [ -d "$BAK" ] || return 0
+  targets | while IFS= read -r _t; do
+    _b="$BAK/stock$(printf '%s' "$_t" | tr '/' '_')"
+    [ -f "$_b" ] && continue; same "$R$_t" && continue
+    grep -q " $R$_t " /proc/mounts 2>/dev/null && continue
+    cp "$R$_t" "$_b.tmp" 2>/dev/null && mv -f "$_b.tmp" "$_b" || drop "$_b.tmp"
+  done
+}
+backup() {
+  init; stock_backup; _t="$TP/bk"; drop "$_t"; mkdir -p "$_t/animations"
+  cp "$CONF" "$D/favs" "$D/sources" "$D/targets" "$_t/"
+  for _f in "$LIB"/*.zip; do [ -f "$_f" ] && ln -s "$_f" "$_t/animations/${_f##*/}"; done
+  _o="$BAK/backup-$(date +%Y%m%d-%H%M%S).tar"
+  tar -chf "$_o.tmp" -C "$_t" . 2>/dev/null && mv -f "$_o.tmp" "$_o" || { drop "$_o.tmp" "$_t"; err "Could not make the backup. Is storage full?"; }
+  drop "$_t"; ok; echo "$_o"
+}
+backups() { init; ok; for _f in "$BAK"/backup-*.tar; do [ -f "$_f" ] && printf '%s\t%s\n' "${_f##*/}" "$(size "$_f")"; done | sort -r; for _f in "$BAK"/stock_*.zip; do [ -f "$_f" ] && printf 'stock\t%s\n' "${_f##*/}"; done; return 0; }
+restore() {
+  case "$1" in */*) err "That is not a backup file" ;; backup-*.tar) ;; *) err "That is not a backup file" ;; esac
+  _f="$BAK/$1"; [ -f "$_f" ] || err "That backup is gone"; init
+  tar -tf "$_f" > "$TP/tl" 2>/dev/null || err "The backup is damaged"
+  grep -qE '^/|(^|/)\.\.(/|$)' "$TP/tl" && err "The backup has unsafe file names"
+  tar -tvf "$_f" 2>/dev/null | grep -qE '^[^-d]| link to ' && err "The backup has links inside, so it was not made by this module"
+  _t="$TP/rs"; drop "$_t"; mkdir -p "$_t"; tar -xf "$_f" -C "$_t" 2>/dev/null || { drop "$_t"; err "The backup is damaged, or storage is full"; }
+  [ -z "$(find "$_t" ! -type f ! -type d; find "$_t" -type f -links +1)" ] && [ -f "$_t/settings.conf" ] || { drop "$_t"; err "The backup is damaged"; }
+  _c=0
+  for _z in "$_t"/animations/*.zip; do
+    [ -f "$_z" ] || continue; _n="${_z##*/}"; [ -e "$LIB/$_n" ] && continue
+    cp "$_z" "$LIB/.part.tmp" && mv -f "$LIB/.part.tmp" "$LIB/$_n" || { drop "$LIB/.part.tmp" "$_t"; err "Storage is full. $_c animations were restored."; }
+    _c=$((_c + 1))
+  done
+  while IFS='=' read -r _k _v; do ( deploy() { :; }; set_setting "$_k" "$_v" ) >/dev/null; done < "$_t/settings.conf"
+  for _x2 in favs sources; do cat "$D/$_x2" "$_t/$_x2" 2>/dev/null | awk 'NF && !s[$0]++' > "$D/$_x2.tmp" && mv -f "$D/$_x2.tmp" "$D/$_x2"; done
+  drop "$_t"; deploy; ok; echo "$_c"
+}
+
+# ---- choosing the stock file by hand
+locate() {
+  init; ok; targets > "$TP/tg"
+  { cat "$TP/tg"; for _d in /product /system /system_ext /vendor /odm /oem /my_product; do [ -d "$R$_d" ] && find "$R$_d" -maxdepth 5 -iname '*bootanim*.zip' -type f 2>/dev/null | sed "s|^$R||"; done; } | awk '!s[$0]++' | while IFS= read -r _t; do
+    if grep -qxF -- "$_t" "$D/targets"; then _w=added; elif grep -qxF -- "$_t" "$TP/tg"; then _w=auto; else _w=found; fi
+    printf '%s\t%s\t%s\n' "$_t" "$_w" "$(size "$R$_t")"
+  done
+}
+target_add() {
+  init
+  case "$1" in *"$NL"*|*"$TAB"*|*/../*|*' '*) err "That path is not valid" ;; /system/*.zip|/product/*.zip|/system_ext/*.zip|/vendor/*.zip|/odm/*.zip|/oem/*.zip|/my_*/*.zip) ;; *) err "The path must be a .zip in a system folder, such as /product/media/bootanimation.zip" ;; esac
+  [ -f "$R$1" ] || err "There is no file at $1"
+  case "$(printf '%s' "${1##*/}" | tr 'A-Z' 'a-z')" in *boot*|*anim*) ;; *) err "That file does not look like a boot animation" ;; esac
+  targets | grep -qxF -- "$1" || echo "$1" >> "$D/targets"; stock_backup; deploy; ok
+}
+target_rm() { without "$1" "$D/targets"; deploy; ok; }
+
+# ---- online sources added by the user
+source_add() { url_ok "$1" || err "Type a full web address starting with https://"; init; grep -qxF -- "$1" "$D/sources" || echo "$1" >> "$D/sources"; ok; }
+
+# ---- status
+screen() { _s="$(wm size 2>/dev/null | sed -n 's/^Physical size: *//p' | head -n 1)"; case "$_s" in [0-9]*x[0-9]*) echo "$_s" > "$D/state/screen" ;; *) _s="$(cat "$D/state/screen" 2>/dev/null)" ;; esac; echo "${_s:-1080x2400}"; }
+manager() { if [ -d "$ADB/ksu" ]; then echo "KernelSU"; elif [ -d "$ADB/ap" ]; then echo "APatch"; elif [ -d "$ADB/magisk" ]; then echo "Magisk"; else echo "Unknown"; fi; }
+status() {
+  init; ok
+  echo "active$TAB$(cat "$D/active.name" 2>/dev/null)"; echo "screen$TAB$(screen)"
+  echo "tripped$TAB$(cat "$D/state/tripped" 2>/dev/null)"; echo "mounted$TAB$(cat "$D/state/mounted" 2>/dev/null)"
+  echo "manager$TAB$(manager)"; echo "version$TAB$(sed -n 's/^version=//p' "$SELF_DIR/module.prop")"; echo "folder$TAB$U"
+  for _k in mount:auto random:off sound:on guard:3 theme_ui:dark sort:new keep_videos:on; do echo "set_${_k%%:*}$TAB$(get "${_k%%:*}" "${_k#*:}")"; done
+  sed "s/^/source$TAB/" "$D/sources"
+}
+line() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+doctor() {
+  init; ok; targets > "$TP/tg"
+  line info Phone "$(prop ro.product.model) ($(prop ro.product.device)), Android $(prop ro.build.version.release)"
+  _os="$(prop ro.mi.os.version.name)"; [ -n "$_os" ] && line info System "HyperOS ${_os#OS}"
+  line info "Root manager" "$(manager)"
+  if "$FF" -version >/dev/null 2>&1; then line ok "Video converter" "Works"; else line error "Video converter" "Does not run on this phone. Reinstall the module."; fi
+  if "$PMZ" list "$BIN/check.zip" >/dev/null 2>&1; then line ok "Zip tool" "Works"; else line error "Zip tool" "Does not run on this phone. Reinstall the module."; fi
+  if [ -s "$TP/tg" ]; then line ok "Stock animation" "$(tr '\n' ' ' < "$TP/tg")"; else line warn "Stock animation" "Not found. Pick it by hand in Settings."; fi
+  grep -q '^/apex/' "$TP/tg" && line warn "APEX animation" "This phone keeps its animation in a locked package. A bind mount will be tried."
+  if theme_ok; then line ok "HyperOS theme folder" "Supported"; else line info "HyperOS theme folder" "Not used by this phone"; fi
+  case "$(prop ro.product.manufacturer | tr 'A-Z' 'a-z')" in samsung) line error "Samsung" "Samsung's own system uses QMG files, so zip animations do not play. Custom ROMs are fine." ;; esac
+  if [ -f "$ACTIVE" ]; then case "$(cat "$D/state/mounted" 2>/dev/null)" in ok) line ok "Mounted" "Your animation was in place at the last boot" ;; missing) line warn "Mounted" "Not in place at the last boot. Another method is used from the next one." ;; *) line info "Mounted" "Checked after the next restart" ;; esac; fi
+  [ -f "$D/state/bind_needed" ] && line info "Method" "Bind mount, because the root manager did not mount the file"
+  for _m in video-to-bootanimation custom_bootanimation; do [ -d "$ADB/modules/$_m" ] && [ ! -e "$ADB/modules/$_m/disable" ] && line warn "Other module" "$_m also changes the boot animation. Turn one of them off."; done
+  if command -v curl >/dev/null 2>&1; then line ok "Downloads" "Ready (only used by Browse)"; else line info "Downloads" "No curl on this phone, a simpler tool is used"; fi
+  _fr="$(free_mb "$D")"; if [ "$_fr" -ge 1000 ]; then line ok "Free space" "$_fr MB"; else line warn "Free space" "$_fr MB. Builds need up to 1000 MB for a moment."; fi
+}
+
+c="$1"; [ $# -gt 0 ] && shift
+case "$c" in set|apply|stock|fav|rename|delete|import|keep|build|fit|export|backup|restore|target-add|target-rm|source-add|source-rm|uninstall) lock ;; esac
+case "$c" in
+  init) init; for _x3 in "$D"/tmp/[0-9]*; do [ -d "/proc/${_x3##*/}" ] || drop "$_x3"; done; stock_backup; ok ;; status) status ;; doctor) doctor ;; log) ok; tail -n 300 "$D/log.txt" 2>/dev/null ;; set) init; set_setting "$1" "$2" ;;
+  list) lib_list ;; thumb) init; lib_file "$1"; ok; thumb "$F" "$1" ;; apply) apply "$1" ;; stock) unset_active ;; fav) init; fav "$1" "$2" ;;
+  rename) init; rename_anim "$1" "$2" ;; delete) init; delete_anim "$1" ;; import) file_ok "$1"; import_zip "$1" "$2" ;;
+  preview) preview "$1" ;; preview-clear) preview_clear_; drop "$D/tmp/dl.zip"; ok ;;
+  fetch) init; download "$1" "$D/tmp/dl.zip" 209715200 || err "Could not download it: $WHY"; ok ;;
+  fetch-text) init; download "$1" "$TP/page" 4000000 || err "Could not open it: $WHY"; ok; cat "$TP/page"; drop "$TP/page" ;;
+  keep) import_zip "$D/tmp/dl.zip" "$1"; drop "$D/tmp/dl.zip" ;;
+  probe) probe "$1" ;; strip) strip "$1" ;; ls) ls_dir "$1" "$2" ;; videos) videos ;;
+  build) build "$@" ;; fit) fit_anim "$1" "$2" "$3" ;; job) job_state ;; cancel) cancel ;; job-clear) job_running || drop "$JOB/state"; ok ;;
+  _job) init; case "$1" in build) job_build ;; video) job_video ;; esac ;;
+  export) export_anim "$1" "$2" ;; backup) backup ;; backups) backups ;; restore) restore "$1" ;;
+  locate) locate ;; target-add) target_add "$1" ;; target-rm) target_rm "$1" ;; source-add) source_add "$1" ;; source-rm) without "$1" "$D/sources"; ok ;;
+  boot) case "$1" in early) boot_early ;; mounted) boot_mounted ;; late) boot_late ;; esac ;;
+  uninstall) theme_clear; drop "$GUARD" "$D"/* ; rmdir "$D" 2>/dev/null ;;
+  *) echo "ERR|Unknown command"; exit 2 ;;
+esac

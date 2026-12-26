@@ -1,0 +1,31 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check versions agree
+        run: |
+          prop=$(sed -n 's/^version=//p' module/module.prop)
+          json=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' module/update.json)
+          a=$(sed -n 's/^versionCode=//p' module/module.prop)
+          b=$(sed -n 's/.*"versionCode": *\([0-9]*\).*/\1/p' module/update.json)
+          [ "$GITHUB_REF_NAME" = "$prop" ] && [ "$prop" = "$json" ] && [ "$a" = "$b" ]
+      - run: sudo apt-get update && sudo apt-get install -y mksh
+      - run: pip install ziglang playwright && playwright install --with-deps chromium
+      - run: sh tests/run.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # never replace a release people may already have downloaded
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then echo "::error::$GITHUB_REF_NAME is already released"; exit 1; fi
+          cd dist && sha256sum *.zip > SHA256SUMS.txt && cd ..
+          awk '/^## /{n++} n==1' CHANGELOG.md | sed 1d > notes.md
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre=--latest ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "Primal's Modern Video To Bootanimation $GITHUB_REF_NAME" --notes-file notes.md $pre

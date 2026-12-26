@@ -1,0 +1,5 @@
+dist/
+build/
+module/webroot/cache/
+module/webroot/thumbs/
+node_modules/

@@ -1,0 +1,7 @@
+id=primal-modern-bootanimation
+name=Primal's Modern Video To Bootanimation
+version=v1.0.0-beta1
+versionCode=100
+author=Primal Breath
+description=Turn videos into boot animations from a GUI. Preview, loop, resize, browse, back up and switch without flashing. Based on video-to-bootanimation by rhythmcache.
+updateJson=https://raw.githubusercontent.com/ThePrimalBreath/Primals-Modern-Video-To-Bootanimation/main/module/update.json

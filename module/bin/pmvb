@@ -47,18 +47,22 @@ drop() { # the only place that deletes: just the module's own files, never anyth
   done
 }
 LOCKED=0
-finish() { drop "$TP"; [ "$LOCKED" = 0 ] || drop "$D/lock"; }
+finish() { drop "$TP"; [ "$LOCKED" = 1 ] && [ "$(cat "$D/lock" 2>/dev/null)" = $$ ] && drop "$D/lock"; }
 trap finish EXIT
-lock() { # one change at a time. A lock left by a killed run is taken over
-  mkdir -p "$D"; _l=0
-  until mkdir "$D/lock" 2>/dev/null; do
-    _o="$(cat "$D/lock/pid" 2>/dev/null)"
-    if [ -n "$_o" ] && ! grep -q pmvb "/proc/$_o/cmdline" 2>/dev/null; then drop "$D/lock"; continue; fi
-    _l=$((_l + 1)); [ "$_l" -gt 120 ] && err "The module is busy with something else. Try again in a moment."
-    [ -z "$_o" ] && [ "$_l" -gt 5 ] && drop "$D/lock"
+lock() { # one change at a time. Linking a finished file can only work for one process, unlike some versions of mkdir
+  mkdir -p "$D"; _l=0; echo $$ > "$D/lock.$$" || err "Storage is full, so nothing was changed"
+  until ln "$D/lock.$$" "$D/lock" 2>/dev/null; do
+    _o="$(cat "$D/lock" 2>/dev/null)"
+    if [ -n "$_o" ] && ! grep -q pmvb "/proc/$_o/cmdline" 2>/dev/null; then # left by a killed run
+      mv -f "$D/lock" "$D/lock.old.$$" 2>/dev/null
+      # someone else took over in between: give it back
+      [ -f "$D/lock.old.$$" ] && [ "$(cat "$D/lock.old.$$")" != "$_o" ] && ln "$D/lock.old.$$" "$D/lock" 2>/dev/null
+      drop "$D/lock.old.$$"; continue
+    fi
+    _l=$((_l + 1)); [ "$_l" -gt 120 ] && { drop "$D/lock.$$"; err "The module is busy with something else. Try again in a moment."; }
     sleep 1
   done
-  echo $$ > "$D/lock/pid"; LOCKED=1
+  drop "$D/lock.$$"; LOCKED=1
 }
 log() {
   mkdir -p "$D" 2>/dev/null
@@ -229,7 +233,7 @@ boot_early() { # must be quick, it holds up the boot
     log "guard: $_lim boots did not finish, stock animation restored"
     return 0
   fi
-  drop "$D/lock"
+  drop "$D"/lock*
   if [ ! -f "$ACTIVE" ]; then { [ -e "$MOD/system" ] || [ -f "$D/state/theme_ours" ]; } && deploy; return 0; fi
   if [ -f "$D/state/theme_undone" ]; then drop "$D/state/theme_undone" "$D/state/theme_before.zip"; deploy; elif [ "$(mod_stale)" = 1 ]; then deploy; fi
   case "$(get mount auto)" in bind) bind_all all ;; auto) [ -f "$D/state/bind_needed" ] && bind_all all ;; esac

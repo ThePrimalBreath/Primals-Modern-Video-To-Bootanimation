@@ -128,8 +128,8 @@ i=tarfile.TarInfo('./animations/leak.zip'); i.type=tarfile.LNKTYPE; i.linkname=s
 PY
 t "backup with a hard link refused" 'E_ restore backup-evil.tar | grep -q "^ERR" && [ ! -e "$L/leak.zip" ]'
 printf 'red\nblue\ngreen\n' > "$D/favs"; ln -s /dev/full "$D/favs.tmp"; E_ fav red 0 > "$T/o"; t "full storage keeps favourites" 'grep -q "^ERR" "$T/o" && [ "$(wc -l < "$D/favs")" = 3 ]'
-mv "$P/system/bin/bootanimation" "$T/theme-lib"; miss=0; for i in $(seq 12); do E_ apply red >/dev/null & E_ apply green >/dev/null & wait; cmp -s "$D/active.zip" "$L/$(cat "$D/active.name").zip" || miss=1; done; t "two changes at once stay consistent" '[ "$miss" = 0 ] && [ ! -e "$D/lock" ]'
-mkdir -p "$D/lock"; echo 999999 > "$D/lock/pid"; t "a dead lock is taken over" '[ "$(E_ apply red)" = OK ]'
+mv "$P/system/bin/bootanimation" "$T/theme-lib"; miss=0; for i in $(seq 12); do E_ apply red >/dev/null & E_ apply green >/dev/null & wait; cmp -s "$D/active.zip" "$L/$(cat "$D/active.name").zip" || miss=1; done; t "two changes at once stay consistent" '[ "$miss" = 0 ] && ! ls "$D"/lock* 2>/dev/null'
+echo 999999 > "$D/lock"; t "a dead lock is taken over" '[ "$(E_ apply red)" = OK ]'
 E_ export module red >/dev/null; t "exported module has the installer" '"$Z" list "$U/Exports/red (module).zip" | grep -q update-binary && "$Z" cat "$U/Exports/red (module).zip" META-INF/com/google/android/updater-script | grep -q "#MAGISK"'
 printf '100 200 5\nf 1 0 part0 10\n' > "$T/red/desc.txt"; "$Z" pack "$T/red" "$L/fade.zip"; t "fade parts work" '[ "$(E_ apply fade)" = OK ]'
 t "links with an apostrophe" '[ "$(E_ source-add "https://example.com/it'"'"'s/")" = OK ]'
